@@ -4,7 +4,7 @@ const os = require('os');
 
 const PORT = process.env.PORT || 3000;
 const VERSION = 'v3';
-const CRASH_FLAG = '/tmp/.sentinel_demo_crashed';
+const CRASH_FLAG = '/app/state/.sentinel_demo_crashed';
 const startedAt = Date.now();
 
 // If the crash button was clicked in this container, keep crashing on restart so
