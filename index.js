@@ -1,71 +1,46 @@
 const express = require('express');
+const fs = require('fs');
 const os = require('os');
 
-const app = express();
 const PORT = process.env.PORT || 3000;
-const VERSION = 'v2';
+const VERSION = 'v3';
+const CRASH_FLAG = '/tmp/.sentinel_demo_crashed';
 const startedAt = Date.now();
 
-let healthy = true;
-const leak = [];
-let oomTimer = null;
+// If the crash button was clicked in this container, keep crashing on restart so
+// Docker enters a restart loop and Sentinel's Flight Recorder triggers auto-rollback.
+if (fs.existsSync(CRASH_FLAG)) {
+  console.error(`[${VERSION}] FATAL: Persistent crash state detected after button trigger`);
+  console.error('Error: connect ECONNREFUSED 127.0.0.1:5432');
+  setTimeout(() => process.exit(1), 400);
+}
 
+const app = express();
 app.use(express.json());
 
 function stats() {
   return {
     version: VERSION,
-    healthy,
+    healthy: true,
     uptime_s: Math.floor((Date.now() - startedAt) / 1000),
     hostname: os.hostname(),
     rss_mb: Math.round(process.memoryUsage().rss / (1024 * 1024)),
     has_database_url: Boolean(process.env.DATABASE_URL),
-    oom_running: Boolean(oomTimer),
   };
 }
 
 app.get('/health', (req, res) => {
-  if (!healthy) {
-    return res.status(500).json({ status: 'unhealthy', version: VERSION });
-  }
   res.status(200).json({ status: 'ok', ...stats() });
 });
 
 app.get('/api/status', (req, res) => res.json(stats()));
 
-app.post('/sim/health', (req, res) => {
-  healthy = typeof req.body?.healthy === 'boolean' ? req.body.healthy : !healthy;
-  console.log(`[sim] /health toggled -> ${healthy ? '200 OK' : '500 UNHEALTHY'}`);
-  res.json(stats());
-});
-
-app.post('/sim/crash', (req, res) => {
-  console.error('[sim] Fatal runtime crash triggered from simulator UI');
-  res.json({ ok: true, message: 'Exiting with code 1 in 500ms...' });
-  setTimeout(() => process.exit(1), 500);
-});
-
-app.post('/sim/oom', (req, res) => {
-  if (!oomTimer) {
-    console.warn('[sim] Starting memory leak loop (32 MB / 250ms) until OOM...');
-    oomTimer = setInterval(() => {
-      leak.push(Buffer.alloc(32 * 1024 * 1024, 1));
-    }, 250);
-  }
-  res.json({ ok: true, message: 'Memory allocation loop started', ...stats() });
-});
-
-app.post('/sim/log-secret', (req, res) => {
-  // Built dynamically so main passes Pre-flight Guard while testing Sentinel's runtime log redaction.
-  const fakeAws = ['AKIA', 'IOSFODNN7', 'EXAMPLE'].join('');
-  console.log(`[sim] Testing redaction: aws=${fakeAws} db_pass=supersecret999`);
-  res.json({ ok: true, message: 'Emitted fake secret line — check Sentinel Live Logs to verify [REDACTED]' });
-});
-
-app.post('/sim/error-log', (req, res) => {
-  console.error("Error: connect ECONNREFUSED 127.0.0.1:5432");
-  console.error("Error: EACCES: permission denied, open '/data/app.log'");
-  res.json({ ok: true, message: 'Emitted sample DB & permission errors to stderr' });
+app.post('/trigger-error', (req, res) => {
+  console.error(`[${VERSION}] FATAL: Production error triggered from UI`);
+  console.error('Error: connect ECONNREFUSED 127.0.0.1:5432');
+  try { fs.writeFileSync(CRASH_FLAG, String(Date.now())); } catch {}
+  res.json({ ok: true, version: VERSION, message: 'Fatal error triggered — crashing container for Sentinel auto-rollback...' });
+  setTimeout(() => process.exit(1), 300);
 });
 
 const HTML = `<!doctype html>
@@ -73,84 +48,92 @@ const HTML = `<!doctype html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Sentinel Demo App · ${VERSION}</title>
+<title>Sentinel Demo · ${VERSION}</title>
 <style>
   :root { color-scheme: dark; }
-  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: #0b0f17; color: #e5e7eb; }
-  .wrap { max-width: 760px; margin: 40px auto; padding: 0 20px; }
-  .head { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 24px; }
-  .pill { font-family: ui-monospace, monospace; font-size: 13px; padding: 4px 10px; border-radius: 999px; border: 1px solid #263248; background: #121a29; }
-  .ok { color: #4ade80; border-color: #166534; }
-  .bad { color: #f87171; border-color: #991b1b; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-bottom: 24px; }
-  .card { background: #111827; border: 1px solid #1f2937; border-radius: 12px; padding: 16px; }
-  .label { font-size: 12px; color: #9ca3af; margin-bottom: 6px; }
-  .val { font-size: 20px; font-weight: 600; font-family: ui-monospace, monospace; }
-  .actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 10px; }
-  button { cursor: pointer; text-align: left; padding: 12px 14px; border-radius: 10px; border: 1px solid #2d3748; background: #162032; color: #f3f4f6; font-size: 14px; }
-  button:hover { border-color: #60a5fa; background: #1c2a42; }
-  button.danger { border-color: #7f1d1d; background: #221318; }
-  button.danger:hover { border-color: #ef4444; background: #33171f; }
-  button small { display: block; color: #9ca3af; font-size: 12px; margin-top: 4px; }
-  pre { background: #070a10; border: 1px solid #1f2937; border-radius: 10px; padding: 12px; font-size: 12px; color: #93c5fd; overflow: auto; min-height: 44px; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+    font-family: ui-sans-serif, system-ui, -apple-system, sans-serif;
+    background: radial-gradient(circle at top, #1e1b4b 0%, #090d16 65%);
+    color: #f8fafc;
+  }
+  .card {
+    width: 100%; max-width: 520px; text-align: center;
+    background: rgba(15, 23, 42, 0.88); border: 1px solid #312e81;
+    border-radius: 20px; padding: 36px 28px; box-shadow: 0 24px 60px rgba(0,0,0,0.5);
+  }
+  .ver-badge {
+    display: inline-block; font-family: ui-monospace, monospace;
+    font-size: 38px; font-weight: 800; letter-spacing: 0.04em;
+    padding: 8px 26px; border-radius: 999px; margin-bottom: 14px;
+    background: linear-gradient(135deg, #6366f1, #a855f7); color: #fff;
+    box-shadow: 0 0 32px rgba(139, 92, 246, 0.45);
+  }
+  h1 { margin: 0 0 8px; font-size: 22px; font-weight: 700; }
+  .meta { font-family: ui-monospace, monospace; font-size: 13px; color: #94a3b8; margin-bottom: 28px; }
+  .crash-btn {
+    width: 100%; cursor: pointer; padding: 18px 24px; border-radius: 14px;
+    border: 1px solid #f43f5e; background: linear-gradient(135deg, #e11d48, #be123c);
+    color: #fff; font-size: 18px; font-weight: 700; letter-spacing: 0.01em;
+    box-shadow: 0 10px 28px rgba(225, 29, 72, 0.35); transition: transform 0.12s, opacity 0.15s;
+  }
+  .crash-btn:hover:not(:disabled) { transform: translateY(-1px); filter: brightness(1.08); }
+  .crash-btn:disabled { opacity: 0.6; cursor: wait; }
+  .status {
+    margin-top: 20px; min-height: 48px; padding: 12px 14px; border-radius: 10px;
+    background: #0b1120; border: 1px solid #1e293b;
+    font-family: ui-monospace, monospace; font-size: 12.5px; color: #38bdf8;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .status.err { color: #fb7185; border-color: #881337; }
 </style>
 </head>
 <body>
-<div class="wrap">
-  <div class="head">
-    <div>
-      <h1 style="margin:0;font-size:24px;">Sentinel Demo App</h1>
-      <div style="color:#9ca3af;font-size:13px;margin-top:4px;">Live control panel to simulate failures, crashes, OOM, and log redaction</div>
-    </div>
-    <div style="display:flex;gap:8px;align-items:center;">
-      <span class="pill" id="ver">${VERSION}</span>
-      <span class="pill ok" id="health">HEALTHY 200</span>
-    </div>
-  </div>
-
-  <div class="grid">
-    <div class="card"><div class="label">Uptime</div><div class="val" id="uptime">-</div></div>
-    <div class="card"><div class="label">Memory (RSS)</div><div class="val" id="mem">-</div></div>
-    <div class="card"><div class="label">Container</div><div class="val" id="host" style="font-size:14px;">-</div></div>
-    <div class="card"><div class="label">DATABASE_URL</div><div class="val" id="db">-</div></div>
-  </div>
-
-  <div class="card" style="margin-bottom:16px;">
-    <div class="label" style="margin-bottom:12px;">FAILURE SIMULATORS (TEST SENTINEL LIVE)</div>
-    <div class="actions">
-      <button onclick="sim('/sim/health')">Toggle /health (200 / 500)<small>Simulate health check failure</small></button>
-      <button onclick="sim('/sim/log-secret')">Emit Fake Secret to Logs<small>Verify [REDACTED] in Live Logs</small></button>
-      <button onclick="sim('/sim/error-log')">Emit DB &amp; EACCES Errors<small>Test Live Logs &amp; Failure Playbooks</small></button>
-      <button class="danger" onclick="if(confirm('Crash container with exit code 1?')) sim('/sim/crash')">Crash Now (exit 1)<small>Trigger Flight Recorder + rollback</small></button>
-      <button class="danger" onclick="if(confirm('Leak memory until OOM kill (exit 137)?')) sim('/sim/oom')">Trigger OOM Kill<small>Allocate 32 MB/250ms past 512 MB</small></button>
-    </div>
-  </div>
-
-  <pre id="out">Ready. Poll refreshing every 2s...</pre>
+<div class="card">
+  <div class="ver-badge">VERSION ${VERSION}</div>
+  <h1>Sentinel Self-Healing Demo</h1>
+  <div class="meta" id="meta">Status: HEALTHY 200 &nbsp;•&nbsp; Uptime: 0s</div>
+  <button class="crash-btn" id="btn" onclick="triggerCrash()">
+    Trigger Fatal Error &amp; Auto-Rollback
+  </button>
+  <div class="status" id="status">Running ${VERSION}. Click above to crash and watch Sentinel roll back to previous version.</div>
 </div>
 <script>
-  const out = document.getElementById('out');
-  function render(s) {
-    document.getElementById('uptime').textContent = s.uptime_s + 's';
-    document.getElementById('mem').textContent = s.rss_mb + ' MB' + (s.oom_running ? ' ↑' : '');
-    document.getElementById('host').textContent = s.hostname;
-    document.getElementById('db').textContent = s.has_database_url ? 'SET' : 'MISSING';
-    const h = document.getElementById('health');
-    h.textContent = s.healthy ? 'HEALTHY 200' : 'FAILING 500';
-    h.className = 'pill ' + (s.healthy ? 'ok' : 'bad');
+  const CURRENT = '${VERSION}';
+  const btn = document.getElementById('btn');
+  const statusEl = document.getElementById('status');
+  const metaEl = document.getElementById('meta');
+  let crashed = false;
+
+  async function triggerCrash() {
+    crashed = true;
+    btn.disabled = true;
+    btn.textContent = 'Crashing ' + CURRENT + '…';
+    statusEl.className = 'status err';
+    statusEl.textContent = 'Fatal error sent! Waiting for Sentinel Flight Recorder to roll back…';
+    try { await fetch('/trigger-error', { method: 'POST' }); } catch {}
   }
+
   async function poll() {
-    try { const r = await fetch('/api/status'); if (r.ok) render(await r.json()); } catch {
-      const h = document.getElementById('health'); h.textContent = 'UNREACHABLE'; h.className = 'pill bad';
-    }
-  }
-  async function sim(path) {
     try {
-      const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
-      const d = await r.json();
-      out.textContent = path + ' -> ' + JSON.stringify(d, null, 2);
-      poll();
-    } catch (e) { out.textContent = path + ' -> ' + e.message; }
+      const r = await fetch('/api/status', { cache: 'no-store' });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const s = await r.json();
+      if (s.version && s.version !== CURRENT) {
+        statusEl.className = 'status';
+        statusEl.textContent = 'Rolled back to ' + s.version + '! Reloading…';
+        location.reload();
+        return;
+      }
+      metaEl.textContent = 'Status: HEALTHY 200  •  Version: ' + s.version + '  •  Uptime: ' + s.uptime_s + 's';
+    } catch {
+      metaEl.textContent = 'Status: CRASHED / RECOVERING…';
+      if (crashed) {
+        statusEl.className = 'status err';
+        statusEl.textContent = 'Container crashed — Sentinel is detecting & rolling back to previous version…';
+      }
+    }
   }
   poll();
   setInterval(poll, 2000);
